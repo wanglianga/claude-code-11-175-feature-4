@@ -1,9 +1,9 @@
 {
   "name": "local-mail-workbench",
-  "version": "2.0.0",
+  "version": "3.0.0",
   "private": true,
   "type": "module",
-  "description": "本地多账号邮件工作台（修订版）：懒加载、竞态隔离、独立副本与回复边界",
+  "description": "本地多账号邮件工作台（可恢复附件交付版）：固定附件版本、按收件副本鉴权、分段可恢复下载与撤回失效",
   "scripts": {
     "serve": "python3 server/lab.py",
     "check": "bash tests/run.sh"

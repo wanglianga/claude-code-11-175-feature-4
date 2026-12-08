@@ -1,33 +1,42 @@
-# 本地多账号邮件工作台（修订版）
+# 本地多账号邮件工作台 · 可恢复附件交付
 
-一个纯本地、纯前端 + 标准库 Python 服务的多账号邮件工作台，用于在公用电脑上安全地在
-**客服甲 / 客服乙 / 客户箱 / 密送箱**之间切换。所有地址、邮件与投递均为**虚构样本**
-（`*.example.test`），不连接任何真实邮件服务。
+一个纯本地、纯前端 + 标准库 Python 服务的多账号邮件工作台。所有地址、邮件与投递均为
+**虚构样本**（`*.example.test`），不连接任何真实邮件服务。本次在既有“多账号竞态隔离”
+基础上，交付**可恢复的附件下载**，并修复两个发布页缺陷：
 
-## 1. 旧版缺陷与本次修订
+1. 下载进度停顿后，恢复时把已经完整收到的内容重新下载（重复收取已得字节）；
+2. 公用电脑上换账号打开页面，会看到上一位读者的附件文件名与断点。
 
-| 旧发布版问题 | 修订做法 |
+## 1. 附件交付设计（本题核心）
+
+| 要求 | 实现 |
 | --- | --- |
-| 刚显示未读清单就并行下载两个邮箱的全部正文（`Promise.all(['A','B'])` + 大聚合 JSON） | 冷开只取账号信息与**当前箱摘要**；正文仅在点击某封时按 `/api/mail/<箱>/<编号>` 单独拉取 |
-| 切换后前一个邮箱晚到的正文会填进当前阅读区，并成为下载/回复对象 | 每次切箱/换信推进会话号并 `AbortController` 中止在途请求；响应回来后校验会话与当前箱，失效即丢弃，不渲染、不成为操作对象 |
-| 两箱邮件同名（都叫“补寄申请”）时正文/附件易串 | 缓存键、正文、附件下载全部带 `箱/编号` 归属，按各自数据文件提供 |
-| 已读边界不清 | 已读拆为独立的 `POST /api/read/<箱>/<编号>`，**只有正文真正渲染（打开）后**才落账；切箱、看摘要、收发送回执都不改动任何副本 |
-| 回复投递规则不明、密送可能收到回复 | 服务端统一构造信封：单回只投原发件人；回全投公开地址并排除当前发件账号；密送地址不出现在任何回复信封中 |
-| 各收件箱副本混在一个数组 | 每个收件箱持有独立副本并持久化到 `records/state.json`，互不影响 |
+| 同一封邮件的原件 + 小型速览 | 甲的 A3 邮件带固定原件 **A17 v1**（768 KiB）与 19 字节速览；先“读速览”核对页码再取原件 |
+| 原邮件保留**固定附件版本** | 版本目录 `data/lab.json` 给出版本号 `v1`、不可变 `ETag`（含整文件 SHA256 前 12 位）、整文件与每段 SHA256；邮件 JSON 只存 `attachmentId+version` 指针，永不改写 |
+| 可恢复、不重收 | 原件按 4 个固定 192 KiB 分段文件交付，支持 HTTP `Range`(206)；客户端只把**已确认的完整分段**落为断点，继续时仅请求缺失分段，已收字节不重复下载 |
+| 下载权限由**当前邮箱的收件副本**决定 | 服务端按 `/api/attach/<当前箱>/<邮件id>/...` 定位“本箱是否持有这封收件副本”；他箱邮件（含猜 URL）一律 `403`。服务端不保存任何下载进度，无跨账号断点可泄漏 |
+| 断点不串账号 | 浏览器本地状态按 `箱 → 邮件` 双层分键（`localStorage`），切箱/冷开只读当前箱自己的键；乙箱页面不会出现甲的文件名或断点 |
+| 同名 A17 / B17 来自不同邮件、内容不同 | 甲的 A3→A17 v1（768 KiB 二进制）；乙的 B3→B17 v2（14 字节 `B17 version 2`），各自独立版本与哈希 |
+| 暂停期间版本被撤回 | 撤回只把固定版本标记为 revoked：之后原件/速览/分段请求返回 `410` 且零字节，界面只提示“已失效”；旧分段保留但**绝不拼接进替代版**，邮件仍引用原 `v1`（`replacedBy=null`），不产生新文件 |
+| 受控延迟 / 固定文件 / 本地分段输入 | 延迟在 `data/lab.json` 的 `delay_ms` 配置；固定文件在 `data/files/`；另提供 3 个 64 KiB 尾段（`A17-tail-0..2.bin`）作为“可用的本地分段输入”，可从暂停态用尾段补齐末段并整文件校验 |
+
+每个分段响应都带固定 `ETag`，客户端全程回传 `If-Match`：版本不匹配返回 `412`，撤回返回
+`410`，从协议层杜绝把旧段拼进不同版本。
 
 ## 2. 目录结构
 
 ```
 .
 ├── data/
-│   ├── lab.json            # 账号、原信信封、邮件归属、各接口延迟（复现竞态）
-│   └── mail/               # 每封邮件独立的正文 JSON（含 proof 填充）与附件 .txt
-├── server/lab.py           # 标准库 HTTP 服务：静态托管 + API + 延迟注入 + 状态持久化
+│   ├── lab.json            # 账号、邮件归属、附件版本目录（哈希/分段/延迟）
+│   ├── mail/               # 每封邮件正文 JSON 与普通附件 .txt（含新增 A3/B3）
+│   └── files/              # 固定附件文件：A17 原件/4 分段/3 尾段/速览、B17 原件
+├── server/lab.py           # 标准库 HTTP 服务：静态托管 + 邮件 API + 版本化附件 API + 遥测
 ├── site/
-│   ├── index.html          # 工作台界面
-│   └── app.js              # 懒加载、会话号竞态隔离、按箱缓存、下载与回复
+│   ├── index.html          # 工作台界面（含可恢复附件面板）
+│   └── app.js              # 分箱断点、版本校验、分段续传、撤回守卫、指标计量
 ├── tests/
-│   ├── run-checks.mjs      # Playwright 浏览器验证（7 场景 45 断言）
+│   ├── run-checks.mjs      # Playwright 浏览器验证（8 场景 68 断言）
 │   └── run.sh              # 一键运行验证
 ├── records/                # 浏览器记录（HAR/trace/截图/下载/流量汇总/状态）
 ├── Dockerfile
@@ -50,43 +59,34 @@ docker compose up --build
 # 浏览器访问 http://127.0.0.1:8000
 ```
 
-> 说明：当前交付容器内没有 Docker 守护进程，因此 Dockerfile/Compose 已交付但未在本容器内
-> 实际构建；已用与容器 `CMD` 等价的 `python3 server/lab.py --host 0.0.0.0 --port 8000`
-> 验证可启动、页面与接口均返回 200。
+> 当前交付容器内没有 Docker 守护进程，Dockerfile/Compose 已交付但未在本容器实际构建；
+> 已用与容器 `CMD` 等价的 `python3 server/lab.py --host 0.0.0.0 --port 8000` 验证可启动，
+> 页面、静态脚本与附件接口均返回 200。
 
 ### 测试账号（全部为虚构样本地址）
 
-| 视图 | 名称 | 地址 |
-| --- | --- | --- |
-| 甲箱 | 客服甲 | `agent-a@example.test` |
-| 乙箱 | 客服乙 | `agent-b@example.test` |
-| 客户箱 | 客户箱（原发件人） | `customer@example.test` |
-| 密送箱 | 审计密送 | `audit-bcc@example.test` |
+| 视图 | 名称 | 地址 | 持有的版本化附件 |
+| --- | --- | --- | --- |
+| 甲箱 A | 客服甲 | `agent-a@example.test` | A3 邮件 → **A17 v1**（原件 + 速览） |
+| 乙箱 B | 客服乙 | `agent-b@example.test` | B3 邮件 → **B17 v2**（同名但不同内容） |
+| 客户箱 | 客户箱（原发件人） | `customer@example.test` | 仅回复副本 |
+| 密送箱 | 审计密送 | `audit-bcc@example.test` | 仅原信密送副本 |
 
-样本原信：客户箱发往公开收件人客服甲、客服乙，并密送密送箱；主题“补寄申请”。
-甲、乙两箱各有两封同名邮件（A1/A2、B1/B2），各自带独立附件 `*.txt`。
-
-### 重置数据
+### 重置数据（已读、回复副本、撤回状态、服务端遥测全部清空）
 
 ```bash
 curl -X POST http://127.0.0.1:8000/api/reset
 ```
 
-## 4. 接口与投递规则
+## 4. 附件相关接口
 
-- `GET /api/accounts`：账号与原信公开信封（不含密送地址以外的多余信息）。
-- `GET /api/inbox/<A|B>`：**仅摘要**（编号、id、主题、未读/已读、有无附件）+ 本箱回复副本，无正文。
-- `GET /api/mail/<箱>/<编号>`：单封正文（含 proof 完整性填充），纯读取、**不记已读**。
-- `POST /api/read/<箱>/<编号>`：正文打开后单独记本人副本已读。
-- `GET /api/attachment/<箱>/<编号>`：下载该箱该封归属的附件。
-- `POST /api/send`：受理回复，body `{box,n,id,mode:"single"|"all",text}`。
-  - 单回：收件仅 `customer@example.test`，无抄送。
-  - 回全：收件 `customer@example.test`，抄送另一公开客服，**排除当前发件账号**。
-  - 两种回复都**不会**出现在密送箱；密送箱只持有原信密送副本。
-- `GET /api/copies/from`、`/api/copies/bcc`：客户箱 / 密送箱视角副本。
-
-延迟在 `data/lab.json` 的 `delay_ms` 中配置（如甲箱首封正文 420ms），用于稳定复现
-“旧正文未返回即切箱”的竞态。
+- `GET /api/attach/<box>/<mailId>/manifest`：该箱该封的**固定版本清单**（版本号、ETag、整文件/分段 SHA256、尺寸、分段与速览 URL、是否 revoked）。他箱邮件返回 `403`。
+- `GET /api/attach/<box>/<mailId>/preview`：小型速览；撤回后 `410`。
+- `GET /api/attach/<box>/<mailId>/segment/<i>`：第 i 个 192 KiB 固定分段，支持 `Range`(206) 与 `If-Match`（版本不符 `412`，撤回 `410`）。
+- `GET /api/attach/<box>/<mailId>/tail-segment/<i>`：64 KiB 本地尾段输入（3 段覆盖末 192 KiB）。
+- `POST /api/attach/<box>/<mailId>/revoke`：撤回固定版本（演示用，持久化）。
+- `GET /api/telemetry`：服务端记录的每个附件请求（类型、状态码、实发字节、Range、ETag）。
+- 普通邮件（A1/A2/B1/B2）仍走原 `GET /api/attachment/<box>/<n>` 整文件接口，行为不变。
 
 ## 5. 浏览器验证（验证方式与实测结论）
 
@@ -96,53 +96,60 @@ curl -X POST http://127.0.0.1:8000/api/reset
 bash tests/run.sh
 ```
 
-脚本会自动启动服务、为每个场景创建**全新（空缓存）浏览器上下文**，用预装 Chromium
-（Playwright 1.65.1）执行，并把记录写入 `records/`。最近一次实测结果：
+脚本自动启动服务，为每个场景创建**全新浏览器上下文**（冷 HTTP 缓存），用预装 Chromium
+（Playwright 1.65.1，chromium-1255）执行，记录写入 `records/`。最近一次实测：
 
 ```
-=== 45 passed, 0 failed, 45 total ===
+=== 68 passed, 0 failed, 68 total ===
 ```
 
-### 七个验证场景
+### 八个验证场景
 
-1. `s1-cold-open`：导航到未读清单可操作且稳定；不预取正文、不预取乙箱。
-2. `s2a-only-first`：空缓存只读第一封，仅首封记已读、第二封仍未读。
-3. `s2b-open-second`：再开第二封，两封正文都能实际打开、请求各自独立。
-4. `s3-race-switch`：甲箱首封正文未返回即切乙箱；晚到的甲箱正文不覆盖乙箱，乙箱可继续
-   阅读、下载附件、回全，操作对象始终是乙箱 B1。
-5. `s4-same-name-ownership`：两箱同名邮件的正文与附件各自归属正确。
-6. `s5-reply-routing`：单回/回全信封、客户箱与另一客服箱副本、密送箱边界。
-7. `s6-read-boundary` / `s7-same-box-race`：反复切箱不改变已读；同箱快速换信时旧请求被中止、
-   阅读区与下载/回复对象锁定在新选中的邮件。
+1. `s1-a-preview-pause`：甲读速览（19 B 单独记录）→ 取前三段后暂停；恰好 3 个分段请求、589824 B，断点按箱持久化并绑定 A17 v1，重复字节 0。
+2. `s2-b-no-leak`：注入甲的断点后切乙箱；乙附件区无 A17/断点字样，会话内零 A17/A3 请求，直连甲的清单/分段 URL 均 `403`。
+3. `s3-b-own-download`：乙冷会话下载自己同名的 B17 v2，内容 `B17 version 2`，SHA256 与固定文件一致。
+4. `s4-a-cold-resume`：**独立冷会话**（storageState 保留本箱断点、HTTP 缓存全新）切回甲，认出 A17 v1 暂停断点；继续后只发 1 个分段请求、仅收第 4 段 192 KiB，保存完整 768 KiB 且整文件 SHA256 与固定凭证一致。
+5. `s5-revoke-during-pause`：暂停期间撤回；按钮禁用、只提示已失效，直连分段 `410` 且零字节，不保存文件，旧三段保留但作业标记 revoked，邮件仍固定引用 v1。
+6. `s5b-a-tail-input`：用 3 个 64 KiB 本地尾段输入补齐末段，整文件 SHA256 仍与 v1 一致，尾段窗口单独计量。
+7. `s6-a-whole`：连续下载恰好 4 个分段请求（顺序 0,1,2,3）、768 KiB、重复字节 0，记录首段等待。
+8. `s7` 服务端语义 + `s8-legacy-regression`：Range 206、If-Match 412、跨箱 403、撤回 410；普通邮件已读边界、旧附件接口、单回/回全信封均无回归。
 
-### 关键实测数据（Playwright 实测响应体，单位字节）
+### 关键实测数据（Chromium 实测响应体，来自 `records/traffic-summary.json`）
 
 | 口径 | 实测 | 说明 |
 | --- | --- | --- |
-| 冷开邮件资料响应体 | **845 B**（上限 24 KiB = 24576 B） | `/api/accounts` 552 + `/api/inbox/A` 293，未取任何正文 |
-| 冷开 HTML | 3326 B | 另记，不计入 24 KiB |
-| 冷开程序脚本 | 12084 B | 另记，不计入 24 KiB |
-| 只读首封的增量传输 | 15190 B | 正文 A1 14856 + 记已读 40 + 摘要刷新 294 |
-| 再开第二封的请求 | `/api/mail/A/2` 29256、`/api/read/A/2` 46 | 第二封独立请求，等待约 225–235ms |
-| 竞态被中止请求 | `/api/mail/A/1` 状态 `-1`（`net::ERR_ABORTED`） | 见 s3/s7 的 HAR |
+| **续传窗口（继续→保存）原件响应体** | **196608 B（192 KiB），上限 320 KiB = 327680 B** | 冷会话只收到缺失的第 4 段 |
+| 续传窗口分段请求数 | **1** | 不重收前三段 |
+| 窗口外速览字节 | 19 B | s1 单独记录，不进续传窗口 |
+| 窗口外前段字节 | 589824 B（3×192 KiB，3 个请求） | s1 单独记录 |
+| 重复收到的原件字节 | **0 B**（暂停恢复 / 连续下载 / 尾段均为 0） | 已确认分段不再请求 |
+| 连续下载请求数 | 4（segment 0,1,2,3） | 整文件 786432 B |
+| 首段等待 | 124 ms（受控延迟分段 0=120ms） | 页面指标区与汇总均记录 |
+| 本地尾段输入 | 3 请求 × 65536 B = 196608 B | 整文件哈希仍一致 |
+| 保存文件哈希 | A17 `987d076a…eae2c3`；B17 `d68c909…c3613` | 与 `data/files` 固定文件 SHA256 完全一致 |
+
+### 实际下载字节核验
+
+- `records/downloads/A17-v1.bin`、`whole-A17-v1.bin`、`tail-A17-v1.bin`：均 786432 B，SHA256 `987d076a03f00ee8b3c22cc6bb22f18e3c7e185158b551a7fcd487aee5eae2c3`，与 A17 v1 固定凭证一致。
+- `records/downloads/B17-v2.bin`：14 B，SHA256 `d68c909547f12c79d3d81e77359128c6d943d9aa12a37c589f53e6f15edc3613`，内容 `B17 version 2`，与 A17 明确不同。
+- `records/downloads/legacy-B1.txt`：普通邮件旧附件回归样本，内容 `B1 original`。
 
 ### 浏览器记录位置
 
-- HAR（响应体内联，可直接导入 DevTools）：`records/har/s1…s7.har`
-- Trace（含快照/截图）：`records/traces/*.zip`，用预装 Playwright 打开：
-  `NODE_PATH=/opt/node-22/lib/node_modules /opt/node-22/bin/npx playwright show-trace records/traces/s3-race-switch.zip`
+- HAR（响应体内联）：`records/har/s1…s8*.har`
+- Trace（含快照/截图）：`records/traces/*.zip`，查看：
+  `NODE_PATH=/opt/node-22/lib/node_modules /opt/node-22/bin/npx playwright show-trace records/traces/s4-a-cold-resume.zip`
 - 截图：`records/screenshots/*.png`
-- 实测下载附件：`records/downloads/B1.txt`（内容 `B1 original`）
-- 逐请求流量与汇总：`records/traffic.json`、`records/traffic-summary.json`
-- 完整断言日志：`records/check-run.log`
+- 逐请求流量：`records/traffic.json`；分窗口汇总：`records/traffic-summary.json`；
+  断言结构化结果：`records/verification.json`
 
 ### 人工核对要点
 
-- 甲箱打开 A1 → 切到乙箱：乙箱仍全部未读；乙箱打开 B1 后只有 B1 已读，甲箱 A1 不被记已读。
-- 乙箱回全 B1：回执收件为客户箱、抄送客服甲，无客服乙、无密送箱；客户箱与甲箱出现副本，密送箱仍只有原信。
-- 甲箱单回 A1：回执仅客户箱，乙箱与密送箱都收不到。
+- 甲箱打开 A3 → 读速览 → 取前三段暂停；刷新/重开页面仍认出 A17 v1 暂停断点，继续后只下载第 4 段即得到完整原件。
+- 切到乙箱打开 B3：看不到任何甲的 A17 信息；乙可正常下载自己的 B17 v2；在 DevTools 里直连 `/api/attach/B/A3/...` 得到 403。
+- 暂停时点“撤回版本（演示）”：附件区只提示已失效，所有原件按钮禁用，不产生下载；`/api/attach/A/A3/manifest` 仍显示版本 v1、revoked=true。
 
 ## 6. 备注
 
-- 已读与副本状态持久化在 `records/state.json`，删除该文件或调用 `/api/reset` 即恢复初始未读。
+- 已读/回复副本持久化在 `records/state.json`，撤回状态在 `records/revoked.json`；删除文件或调用 `/api/reset` 即恢复初始状态。
 - 全程仅使用 Python 标准库与预装的 Node/Playwright，无需联网安装运行时依赖。

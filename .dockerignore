@@ -4,10 +4,13 @@ records/har/
 records/traces/
 records/screenshots/
 records/downloads/
+records/state/
 records/*.log
 records/traffic.json
 records/traffic-summary.json
+records/verification.json
 records/state.json
+records/revoked.json
 .git/
 *.pyc
 __pycache__/

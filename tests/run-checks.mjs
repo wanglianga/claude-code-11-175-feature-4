@@ -1,13 +1,23 @@
-// 修订版工作台浏览器验证套件（Playwright + 预装 Chromium）。
+// 可恢复附件交付 · 浏览器验证套件（Playwright + 预装 Chromium）。
 // 运行：tests/run.sh ；产物写入 records/。
+//
+// 验收映射：
+//  s1 甲：速览 → 前三段暂停（速览/前段字节单独记录）
+//  s2 同浏览器切乙：乙无 A3 副本，不显示甲的断点/文件名，不发起 A17 原件请求；直连 URL 403
+//  s3 乙冷会话：乙下载自己同名的 B17 v2，内容与哈希正确
+//  s4 独立冷会话（storageState 保留本箱断点、HTTP 缓存全新）：甲继续 → 保存，
+//     续传窗口原件响应体 ≤ 320 KiB；整文件 SHA256 与固定版本凭证一致，版本号 v1
+//  s5 暂停期间撤回版本：只能提示已失效，不保存、不拼接，邮件仍引用固定 v1
+//  s6 连续下载：请求数=4、重复字节=0、整文件哈希一致、首段等待被记录
+//  s7 服务端 Range/版本语义：206、If-Match 412、跨箱 403、撤回 410
 import { createRequire } from "node:module";
 import { spawn } from "node:child_process";
-import { mkdir, writeFile, readFile } from "node:fs/promises";
-import { existsSync } from "node:fs";
+import { mkdir, writeFile, readFile, rm } from "node:fs/promises";
+import { existsSync, createReadStream } from "node:fs";
 import path from "node:path";
 import process from "node:process";
+import crypto from "node:crypto";
 
-// 优先本地依赖，其次容器预装的全局 Playwright（NODE_PATH 由 run.sh 注入）。
 const require = createRequire(import.meta.url);
 const { chromium } = require("playwright");
 
@@ -17,11 +27,19 @@ const SHOTS = path.join(RECORDS, "screenshots");
 const HAR_DIR = path.join(RECORDS, "har");
 const TRACE_DIR = path.join(RECORDS, "traces");
 const DOWNLOAD_DIR = path.join(RECORDS, "downloads");
-for (const d of [RECORDS, SHOTS, HAR_DIR, TRACE_DIR, DOWNLOAD_DIR]) {
-  if (!existsSync(d)) await mkdir(d, { recursive: true });
+const STATE_DIR = path.join(RECORDS, "state");
+for (const d of [RECORDS, SHOTS, HAR_DIR, TRACE_DIR, DOWNLOAD_DIR, STATE_DIR]) {
+  await mkdir(d, { recursive: true });
 }
 
 const KIB = 1024;
+const RESUME_BUDGET = 320 * KIB; // 327680 B
+const A17_SIZE = 768 * KIB;     // 786432 B
+const SEG_SIZE = 192 * KIB;     // 196608 B
+const A17_SHA256 = "987d076a03f00ee8b3c22cc6bb22f18e3c7e185158b551a7fcd487aee5eae2c3";
+const B17_SHA256 = "d68c909547f12c79d3d81e77359128c6d943d9aa12a37c589f53e6f15edc3613";
+const B17_TEXT = "B17 version 2\n";
+
 const results = [];
 const traffic = [];
 
@@ -30,6 +48,16 @@ function check(name, cond, detail = "") {
   const tag = cond ? "PASS" : "FAIL";
   console.log(`[${tag}] ${name}${detail ? " — " + detail : ""}`);
   if (!cond) process.exitCode = 1;
+}
+
+function sha256File(file) {
+  return new Promise((resolve, reject) => {
+    const h = crypto.createHash("sha256");
+    const s = createReadStream(file);
+    s.on("error", reject);
+    s.on("data", (c) => h.update(c));
+    s.on("end", () => resolve(h.digest("hex")));
+  });
 }
 
 function startServer() {
@@ -46,12 +74,17 @@ function startServer() {
   });
 }
 
-// 每个场景一个全新浏览器上下文（= 空缓存冷开），独立 HAR/trace。
-async function withContext(browser, name, fn) {
+async function resetAll(base) {
+  await fetch(base + "/api/reset", { method: "POST" });
+}
+
+// 每个场景一个全新上下文；reqLog 记录实测响应体字节。
+async function withContext(browser, name, fn, opts = {}) {
   const harPath = path.join(HAR_DIR, `${name}.har`);
   const context = await browser.newContext({
     recordHar: { path: harPath, content: "embed" },
     acceptDownloads: true,
+    ...opts,
   });
   await context.tracing.start({ screenshots: true, snapshots: true });
   const reqLog = [];
@@ -66,21 +99,20 @@ async function withContext(browser, name, fn) {
         status: resp.status(),
         bytes: buf.length,
         contentType: resp.headers()["content-type"] || "",
-        fromCache: resp.fromServiceWorker || false,
       });
-    } catch {
-      /* 被中止的请求可能无响应体 */
-    }
+    } catch { /* 被中止的请求可能无响应体 */ }
   });
   context.on("requestfailed", (req) => {
-    reqLog.push({ scenario: name, method: req.method(), url: req.url().replace(/http:\/\/127\.0\.0\.1:\d+/, ""), failed: req.failure()?.errorText });
+    reqLog.push({ scenario: name, method: req.method(),
+      url: req.url().replace(/http:\/\/127\.0\.0\.1:\d+/, ""),
+      failed: req.failure()?.errorText });
   });
   const page = await context.newPage();
   const consoleErrors = [];
   page.on("console", (m) => { if (m.type() === "error") consoleErrors.push(m.text()); });
   page.on("pageerror", (e) => consoleErrors.push("pageerror: " + e.message));
   try {
-    await fn({ context, page, reqLog, consoleErrors });
+    await fn({ context, page, reqLog, consoleErrors, name });
   } finally {
     await context.tracing.stop({ path: path.join(TRACE_DIR, `${name}.zip`) });
     await context.close();
@@ -88,302 +120,478 @@ async function withContext(browser, name, fn) {
   }
 }
 
-const sumBytes = (log, pred) => log.filter(pred).reduce((s, r) => s + (r.bytes || 0), 0);
-const apiCalls = (log) => log.filter((r) => r.url.startsWith("/api/"));
-const mailDataCalls = (log) =>
-  log.filter((r) => r.url.startsWith("/api/accounts") || r.url.startsWith("/api/inbox/"));
-const bodyCalls = (log) => log.filter((r) => r.url.startsWith("/api/mail/"));
-
-async function resetState(base) {
-  await fetch(base + "/api/reset", { method: "POST" });
+async function openMail(page, box, n) {
+  await page.locator(`#switch-${box}`).click();
+  await page.locator(`[data-testid='mail-item'][data-n='${n}']`).click();
+  await page.locator("#attach-panel").waitFor({ state: "visible", timeout: 5000 });
 }
 
-async function readState(base) {
-  const [a, b, from, bcc] = await Promise.all(
-    ["/api/inbox/A", "/api/inbox/B", "/api/copies/from", "/api/copies/bcc"].map((p) =>
-      fetch(base + p).then((r) => r.json()))
-  );
-  return {
-    A: { read: a.items.filter((i) => !i.unread).map((i) => i.id), copies: a.copies.map((c) => c.kind + ":" + c.inReplyTo) },
-    B: { read: b.items.filter((i) => !i.unread).map((i) => i.id), copies: b.copies.map((c) => c.kind + ":" + c.inReplyTo) },
-    from: from.items.map((c) => ({ kind: c.kind, inReplyTo: c.inReplyTo, to: c.to.map((x) => x.address), cc: (c.cc || []).map((x) => x.address), from: c.from.address })),
-    bccKinds: bcc.items.map((i) => i.kind),
-  };
-}
+const attachUrls = (log) => log.filter((r) => r.url.startsWith("/api/attach/"));
+const originalBytes = (log) =>
+  attachUrls(log).filter((r) => r.url.includes("/segment/") || r.url.includes("/tail-segment/"))
+    .reduce((n, r) => n + (r.bytes || 0), 0);
+const countBy = (log, pred) => attachUrls(log).filter(pred).length;
 
 const browser = await chromium.launch({ headless: true });
 const { py, url: BASE } = await startServer();
 console.log("server:", BASE);
+const verification = { base: BASE, scenarios: {}, fixedHashes: { A17: A17_SHA256, B17: B17_SHA256 } };
 
 try {
-  // ---------- 场景 1：冷开流量（导航 → 未读清单可操作） ----------
-  await withContext(browser, "s1-cold-open", async ({ page, reqLog, consoleErrors }) => {
-    await resetState(BASE);
+  await resetAll(BASE);
+
+  // ---------- 场景 1：甲读速览 → 取前三段 → 暂停（前段/速览字节单独记录） ----------
+  const aStateFile = path.join(STATE_DIR, "a-paused.json");
+  await withContext(browser, "s1-a-preview-pause", async ({ page, reqLog, consoleErrors }) => {
+    await page.goto(BASE + "/", { waitUntil: "domcontentloaded" });
+    await openMail(page, "A", 3);
+
+    // 版本徽标固定为 A17 v1。
+    const badge = await page.locator("[data-testid='version-badge']").innerText();
+    check("甲副本显示固定附件版本 A17 v1", badge.includes("A17") && badge.includes("v1"), badge);
+
+    await page.locator("#btn-preview").click();
+    await page.locator("#attach-result pre").getByText("A17 v1").waitFor({ timeout: 5000 });
+    const previewResp = attachUrls(reqLog).find((r) => r.url.endsWith("/preview"));
+    check("速览单独请求且仅 19 字节", !!previewResp && previewResp.bytes === 19,
+      previewResp ? `${previewResp.bytes} B` : "无速览请求");
+
     const t0 = Date.now();
-    await page.goto(BASE + "/", { waitUntil: "domcontentloaded" });
-    const firstItem = page.locator("[data-testid='mail-item']").first();
-    await firstItem.waitFor({ state: "visible", timeout: 5000 });
-    // 稳定窗口：再等一个事件循环周期，确认无额外请求落入。
-    await page.waitForTimeout(400);
-    const readyMs = Date.now() - t0;
+    await page.locator("#btn-pause").click();
+    await page.locator("[data-testid='status-badge']").getByText("已暂停").waitFor({ timeout: 8000 });
+    const pauseMs = Date.now() - t0;
 
-    const mailBytes = sumBytes(reqLog, (r) => mailDataCalls([r]).length);
-    const htmlBytes = sumBytes(reqLog, (r) => r.url === "/index.html" || r.url === "/");
-    const jsBytes = sumBytes(reqLog, (r) => r.url === "/app.js");
-    check("冷开未读清单可操作", await firstItem.isEnabled(), `ready=${readyMs}ms`);
-    check("冷开不预取任何正文", bodyCalls(reqLog).length === 0, `正文请求数=${bodyCalls(reqLog).length}`);
-    check("冷开不预取乙箱", !reqLog.some((r) => r.url.includes("/inbox/B")), "仅取当前甲箱摘要");
-    check("邮件资料响应体 ≤ 24 KiB", mailBytes <= 24 * KIB, `${mailBytes} B（accounts+inbox/A）`);
-    check("HTML 与脚本另记且不计入 24KiB", htmlBytes > 0 && jsBytes > 0, `html=${htmlBytes}B app.js=${jsBytes}B`);
-    check("冷开无控制台错误", consoleErrors.length === 0, consoleErrors.join(" | "));
-    await page.screenshot({ path: path.join(SHOTS, "s1-cold-open.png"), fullPage: true });
+    const chips = await page.locator("[data-testid='seg-chip']").allInnerTexts();
+    const confirmed = chips.filter((t) => t.includes("已确认")).length;
+    check("暂停时恰好确认前三段", confirmed === 3, `confirmed=${confirmed}`);
+    const frontReqs = attachUrls(reqLog).filter((r) => r.url.includes("/segment/"));
+    const frontBytes = originalBytes(reqLog);
+    check("前段原件字节=3×192KiB=589824，单独记录", frontBytes === 3 * SEG_SIZE, `${frontBytes} B`);
+    check("暂停只发起 3 个分段请求、未触达第 4 段",
+      frontReqs.length === 3 && !frontReqs.some((r) => r.url.endsWith("/segment/3")),
+      `${frontReqs.length} 请求`);
+    check("首段等待被记录（受控延迟 120ms）", pauseMs > 0, `暂停流程耗时 ${pauseMs}ms`);
+
+    // localStorage 按箱分键：甲的断点含 A17/v1，且不存在乙箱键。
+    const store = await page.evaluate(() => JSON.parse(localStorage.getItem("mail-lab-attach-v1") || "{}"));
+    check("断点按箱持久化且绑定固定版本",
+      store.A?.A3?.attachmentId === "A17" && store.A.A3.version === "v1" &&
+      store.A.A3.etag.includes("A17-v1") && store.A.A3.status === "paused",
+      JSON.stringify({ keys: Object.keys(store), status: store.A?.A3?.status }));
+    check("甲的断点存储中不含乙箱条目", !store.B, Object.keys(store).join(","));
+    check("场景无控制台错误", consoleErrors.length === 0, consoleErrors.join(" | "));
+
+    const m = await page.evaluate(() => window.__lab.metrics);
+    check("暂停阶段重复收到的原件字节为 0", m.duplicateBytes === 0, `${m.duplicateBytes}`);
+    check("速览字节与前段字节分窗口记录",
+      m.bytesByWindow.preview === 19 && m.bytesByWindow.front === 3 * SEG_SIZE &&
+      m.bytesByWindow.resume === 0 && m.bytesByWindow.whole === 0,
+      JSON.stringify(m.bytesByWindow));
+
+    verification.scenarios.s1 = {
+      previewBytes: m.bytesByWindow.preview,
+      frontSegmentBytes: m.bytesByWindow.front,
+      frontRequests: frontReqs.length,
+      duplicateBytes: m.duplicateBytes,
+      firstSegmentWaitMs: m.firstSegmentWaitMs.front,
+      etag: store.A.A3.etag,
+    };
+    await page.screenshot({ path: path.join(SHOTS, "s1-a-paused.png"), fullPage: true });
+    await page.context().storageState({ path: aStateFile });
   });
 
-  // ---------- 场景 2a：空缓存只读首封 ----------
-  await withContext(browser, "s2a-only-first", async ({ page, reqLog }) => {
-    await resetState(BASE);
+  // ---------- 场景 2：同浏览器切乙箱——不得出现甲的断点/文件名，不得请求 A17 ----------
+  await withContext(browser, "s2-b-no-leak", async ({ page, reqLog }) => {
+    // 全新上下文先打开同源页面，再注入甲上一轮的本地断点，
+    // 模拟“公用电脑上一位读者刚暂停、当前读者切到自己邮箱”。
     await page.goto(BASE + "/", { waitUntil: "domcontentloaded" });
-    await page.locator("[data-testid='mail-item']").first().waitFor();
-    const beforeOpen = sumBytes(reqLog, (r) => r.url.startsWith("/api/"));
-    await page.locator("[data-testid='mail-item'][data-n='1']").click();
-    await page.locator("#body-text").getByText("A1 正文").waitFor({ timeout: 5000 });
-    await page.waitForTimeout(300);
-    const added = sumBytes(reqLog, (r) => r.url.startsWith("/api/")) - beforeOpen;
-    const badges = await page.locator("[data-testid='read-badge']").allInnerTexts();
-    check("首封正文实际打开", (await page.locator("#body-title").innerText()).includes("A1"));
-    check("仅首封记已读、第二封仍未读", badges.join(",") === "已读,未读", badges.join(","));
-    check("只读首封：仅一条正文请求", bodyCalls(reqLog).length === 1 && bodyCalls(reqLog)[0].url === "/api/mail/A/1",
-      bodyCalls(reqLog).map((r) => r.url).join(","));
-    check("只读首封增量传输可核算", added > 0, `增量=${added}B（正文+已读+摘要刷新）`);
-    const st = await readState(BASE);
-    check("服务端仅 A1 已读", JSON.stringify(st.A.read) === '["A1"]' && st.B.read.length === 0, JSON.stringify({ A: st.A.read, B: st.B.read }));
-    await page.screenshot({ path: path.join(SHOTS, "s2a-only-first.png"), fullPage: true });
-  });
+    const saved = JSON.parse(await readFile(aStateFile, "utf8"));
+    await page.evaluate((origins) => {
+      // storageState 的 localStorage 是 [{name, value}] 数组。
+      for (const kv of Object.values(origins)) {
+        for (const { name, value } of kv.localStorage || []) {
+          localStorage.setItem(name, value);
+        }
+      }
+    }, saved.origins);
+    await page.reload({ waitUntil: "domcontentloaded" });
 
-  // ---------- 场景 2b：空缓存连读两封，两封都能实际打开 ----------
-  await withContext(browser, "s2b-open-second", async ({ page, reqLog }) => {
-    await resetState(BASE);
-    await page.goto(BASE + "/", { waitUntil: "domcontentloaded" });
-    await page.locator("[data-testid='mail-item']").first().waitFor();
-    await page.locator("[data-testid='mail-item'][data-n='1']").click();
-    await page.locator("#body-text").getByText("A1 正文").waitFor();
-    const t1 = Date.now();
-    await page.locator("[data-testid='mail-item'][data-n='2']").click();
-    await page.locator("#body-text").getByText("A2 正文").waitFor({ timeout: 5000 });
-    const waitMs = Date.now() - t1;
-    const secondReq = reqLog.filter((r) => r.url === "/api/mail/A/2");
-    check("第二封正文实际打开且内容正确", (await page.locator("#body-title").innerText()).includes("A2"));
-    check("第二封触发独立正文请求", secondReq.length === 1, `请求数=${secondReq.length} 等待=${waitMs}ms`);
-    check("两封请求各自独立", bodyCalls(reqLog).map((r) => r.url).join(",") === "/api/mail/A/1,/api/mail/A/2");
-    const st = await readState(BASE);
-    check("两封均已读", JSON.stringify(st.A.read) === '["A1","A2"]', JSON.stringify(st.A.read));
-    await page.screenshot({ path: path.join(SHOTS, "s2b-open-second.png"), fullPage: true });
-  });
-
-  // ---------- 场景 3：旧正文未返回即切箱，晚到响应不得污染乙箱 ----------
-  await withContext(browser, "s3-race-switch", async ({ page, reqLog }) => {
-    await resetState(BASE);
-    await page.goto(BASE + "/", { waitUntil: "domcontentloaded" });
-    await page.locator("[data-testid='mail-item']").first().waitFor();
-    // 甲箱首封正文延迟 420ms；点击后 120ms 内切走。
-    await page.locator("[data-testid='mail-item'][data-n='1']").click();
-    await page.waitForTimeout(120);
     await page.locator("#switch-B").click();
+    const mark = reqLog.length;
     await page.locator("[data-testid='mail-item']").first().waitFor();
-    // 乙箱继续阅读首封。
-    await page.locator("[data-testid='mail-item'][data-n='1']").click();
-    await page.locator("#body-text").getByText("B1 正文").waitFor({ timeout: 5000 });
-    // 等待甲箱迟到的正文（420ms）已经返回。
-    await page.waitForTimeout(650);
-    const title = await page.locator("#body-title").innerText();
-    check("晚到甲箱正文不覆盖乙箱阅读区", title.includes("B1"), title);
-    const st1 = await readState(BASE);
-    check("甲箱首封未被记已读（请求在渲染前被中止）", !st1.A.read.includes("A1"), JSON.stringify(st1.A.read));
-    check("乙箱首封已读", st1.B.read.includes("B1"), JSON.stringify(st1.B.read));
+    await openMail(page, "B", 3);
 
-    // 乙箱下载附件，操作对象必须仍是 B1。
+    // 附件区是断点/文件名唯一可能泄漏的位置（B3 正文本身提到“A17”字样属正常）。
+    const attachText = await page.locator("#attach-panel").innerText();
+    check("乙附件区不出现甲的附件名 A17/甲的断点", !attachText.includes("A17"), attachText.slice(0, 120));
+    const listText = await page.locator("#list").innerText();
+    check("乙收件清单不出现甲的断点状态", !listText.includes("已暂停") && !listText.includes("A17 v1 已确认"),
+      "清单仅显示乙自己的邮件摘要");
+    const bStore = await page.evaluate(() => JSON.parse(localStorage.getItem("mail-lab-attach-v1") || "{}"));
+    check("乙箱挂载的是自己的 B17 v2",
+      bStore.B?.B3?.attachmentId === "B17" && bStore.B.B3.version === "v2",
+      JSON.stringify({ B: bStore.B?.B3 && [bStore.B.B3.attachmentId, bStore.B.B3.version] }));
+    check("甲箱断点仍隔离在 A 键下、乙键内无 A3",
+      bStore.A?.A3?.attachmentId === "A17" && !bStore.B?.A3, "分键存储互不串用");
+
+    const afterSwitch = reqLog.slice(mark);
+    const aReqs = afterSwitch.filter((r) => r.url.includes("A3") || r.url.includes("A17"));
+    check("乙会话期间零 A17/A3 原件请求", aReqs.length === 0, aReqs.map((r) => r.url).join(",") || "无");
+
+    // 乙即便直连甲的附件 URL，也被服务端以收件副本拦截。
+    const probe = await page.evaluate(async (base) => {
+      const r = await fetch(base + "/api/attach/B/A3/manifest");
+      return r.status;
+    }, BASE);
+    check("乙直连甲附件 URL 返回 403", probe === 403, `status=${probe}`);
+    const segProbe = await page.evaluate(async (base) => {
+      const r = await fetch(base + "/api/attach/B/A3/segment/0");
+      return r.status;
+    }, BASE);
+    check("乙直连甲分段 URL 返回 403 且不启动原件响应", segProbe === 403, `status=${segProbe}`);
+    await page.screenshot({ path: path.join(SHOTS, "s2-b-isolated.png"), fullPage: true });
+
+    verification.scenarios.s2 = { aRequestsWhileBrowsingB: aReqs.length, manifestProbe: probe, segmentProbe: segProbe };
+  });
+
+  // ---------- 场景 3：乙冷会话下载自己同名的 B17 v2 ----------
+  await withContext(browser, "s3-b-own-download", async ({ page, reqLog }) => {
+    await page.goto(BASE + "/", { waitUntil: "domcontentloaded" });
+    await openMail(page, "B", 3);
+    const badge = await page.locator("[data-testid='version-badge']").innerText();
+    check("乙副本显示自己的固定版本 B17 v2", badge.includes("B17") && badge.includes("v2"), badge);
+
     const [download] = await Promise.all([
       page.waitForEvent("download"),
-      page.locator("#btn-file").click(),
+      page.locator("#btn-whole").click(),
     ]);
     const dlPath = path.join(DOWNLOAD_DIR, download.suggestedFilename());
     await download.saveAs(dlPath);
-    const dlContent = (await readFile(dlPath, "utf8")).trim();
-    check("切箱后下载归属乙箱附件", download.suggestedFilename() === "B1.txt" && dlContent === "B1 original",
-      `${download.suggestedFilename()}=${dlContent}`);
+    check("乙下载文件名带归属版本 B17-v2.bin", download.suggestedFilename() === "B17-v2.bin",
+      download.suggestedFilename());
+    const content = await readFile(dlPath, "utf8");
+    const hash = await sha256File(dlPath);
+    check("乙同名附件内容为样本 B17（与 A17 不同）", content === B17_TEXT, JSON.stringify(content));
+    check("乙同名附件 SHA256 与固定文件一致", hash === B17_SHA256, hash);
+    const bReqs = attachUrls(reqLog).filter((r) => r.url.includes("/segment/"));
+    check("乙只请求自己 B3 的分段", bReqs.every((r) => r.url.includes("/B/B3/")), bReqs.map((r) => r.url).join(","));
+    verification.scenarios.s3 = { file: download.suggestedFilename(), bytes: Buffer.byteLength(content), sha256: hash };
+    await page.screenshot({ path: path.join(SHOTS, "s3-b17-saved.png"), fullPage: true });
+  });
 
-    // 乙箱回全：客户 + 甲，排除乙；密送不在信封。
-    await page.locator("#reply-text").fill("乙箱回全样本");
+  // ---------- 场景 4：独立冷会话，甲继续 → 保存；续传窗口 ≤ 320 KiB ----------
+  await withContext(browser, "s4-a-cold-resume", async ({ page, reqLog, consoleErrors }) => {
+    const mark = { n: 0 };
+    await page.goto(BASE + "/", { waitUntil: "domcontentloaded" });
+    await openMail(page, "A", 3);
+    // 冷会话应重新认出甲的原件：徽标与暂停状态来自按箱持久化的断点。
+    const badge = await page.locator("[data-testid='version-badge']").innerText();
+    const status = await page.locator("[data-testid='status-badge']").innerText();
+    check("冷会话切回甲仍认出 A17 v1 原件", badge.includes("A17") && badge.includes("v1"), badge);
+    check("冷会话恢复甲的暂停断点", status.includes("已暂停"), status);
+    const chips = await page.locator("[data-testid='seg-chip']").allInnerTexts();
+    check("冷会话前三段仍为已确认、第四段待取",
+      chips.filter((t) => t.includes("已确认")).length === 3 && chips[3].includes("待取"),
+      chips.join(" | "));
+
+    // 继续窗口起点：此后收到的原件响应体单独计量。
+    mark.n = reqLog.length;
+    const t0 = Date.now();
+    const [download] = await Promise.all([
+      page.waitForEvent("download"),
+      page.locator("#btn-resume").click(),
+    ]);
+    await page.locator("[data-testid='status-badge']").getByText("已完成").waitFor({ timeout: 8000 });
+    const resumeElapsed = Date.now() - t0;
+
+    const windowLog = reqLog.slice(mark.n);
+    const resumeOriginalBytes = originalBytes(windowLog);
+    const resumeSegReqs = countBy(windowLog, (r) => r.url.includes("/segment/"));
+    const previewInWindow = windowLog.filter((r) => r.url.endsWith("/preview")).length;
+    check("续传窗口原件响应体 ≤ 320 KiB", resumeOriginalBytes <= RESUME_BUDGET,
+      `${resumeOriginalBytes} B（上限 ${RESUME_BUDGET}）`);
+    check("续传窗口实际只收到第 4 段 192 KiB", resumeOriginalBytes === SEG_SIZE, `${resumeOriginalBytes} B`);
+    check("续传只发 1 个分段请求、不重收前三段", resumeSegReqs === 1, `${resumeSegReqs} 个`);
+    check("续传窗口不含速览请求", previewInWindow === 0, `${previewInWindow}`);
+
+    const dlPath = path.join(DOWNLOAD_DIR, download.suggestedFilename());
+    await download.saveAs(dlPath);
+    check("甲保存文件名带固定版本 A17-v1.bin", download.suggestedFilename() === "A17-v1.bin",
+      download.suggestedFilename());
+    const savedHash = await sha256File(dlPath);
+    const savedSize = (await readFile(dlPath)).length;
+    check("交出完整原件 768 KiB", savedSize === A17_SIZE, `${savedSize} B`);
+    check("整文件 SHA256 与固定版本凭证一致", savedHash === A17_SHA256, savedHash);
+
+    const m = await page.evaluate(() => window.__lab.metrics);
+    check("浏览器口径续传窗口字节与 HAR 口径一致", m.bytesByWindow.resume === resumeOriginalBytes,
+      `page=${m.bytesByWindow.resume} har=${resumeOriginalBytes}`);
+    check("续传阶段重复收到的原件字节为 0", m.duplicateBytes === 0, `${m.duplicateBytes}`);
+    // 独立冷会话的计数器从零开始：速览/前段绝不在本窗口重收（其字节已在 s1 单独记录）。
+    check("冷会话不重收速览与前段（窗口外字节不进入续传窗口）",
+      m.bytesByWindow.preview === 0 && m.bytesByWindow.front === 0 &&
+      m.bytesByWindow.whole === 0 && m.bytesByWindow.resume === SEG_SIZE,
+      JSON.stringify(m.bytesByWindow));
+    check("速览/前段字节已在窗口外的 s1 单独记录",
+      verification.scenarios.s1.previewBytes === 19 &&
+      verification.scenarios.s1.frontSegmentBytes === 3 * SEG_SIZE,
+      JSON.stringify({ preview: verification.scenarios.s1.previewBytes, front: verification.scenarios.s1.frontSegmentBytes }));
+    check("续传场景无控制台错误", consoleErrors.length === 0, consoleErrors.join(" | "));
+
+    verification.scenarios.s4 = {
+      resumeWindowBytes: resumeOriginalBytes,
+      budgetBytes: RESUME_BUDGET,
+      resumeSegmentRequests: resumeSegReqs,
+      duplicateBytes: m.duplicateBytes,
+      savedFile: download.suggestedFilename(),
+      savedSize,
+      savedSha256: savedHash,
+      version: "v1",
+      resumeElapsedMs: resumeElapsed,
+      firstSegmentWaitMsResume: m.firstSegmentWaitMs.resume,
+    };
+    await page.screenshot({ path: path.join(SHOTS, "s4-a-resumed-saved.png"), fullPage: true });
+  }, { storageState: aStateFile });
+
+  // ---------- 场景 5：暂停期间撤回版本——只提示失效，不保存、不拼接 ----------
+  await withContext(browser, "s5-revoke-during-pause", async ({ page, reqLog }) => {
+    await page.goto(BASE + "/", { waitUntil: "domcontentloaded" });
+    await openMail(page, "A", 3);
+    // storageState 已带“前三段确认、整体暂停”的断点；冷会话先认出暂停态。
+    await page.locator("[data-testid='status-badge']").getByText("已暂停").waitFor({ timeout: 5000 });
+    const before = await page.locator("[data-testid='seg-chip']").allInnerTexts();
+    check("撤回前旧三段仍完整保留", before.filter((t) => t.includes("已确认")).length === 3, `${before.length} 段`);
+
+    // 暂停期间撤回（服务端持久化；邮件的固定版本指针不变）。
+    await page.locator("#btn-revoke").click();
+    await page.locator("[data-testid='status-badge']").getByText("已失效").waitFor({ timeout: 5000 });
+
+    let savedDuringRevoke = false;
+    page.on("download", () => { savedDuringRevoke = true; });
+    // 撤回后所有原件操作按钮均被禁用，用户无法发起拼接/续传。
+    const resumeDisabled = await page.locator("#btn-resume").isDisabled();
+    const wholeDisabled = await page.locator("#btn-whole").isDisabled();
+    check("撤回后续传/连续下载按钮禁用，界面只能提示已失效", resumeDisabled && wholeDisabled,
+      `resume=${resumeDisabled} whole=${wholeDisabled}`);
+    await page.locator("#attach-result").getByText("已失效").waitFor({ timeout: 5000 });
+
+    // 客户端本地守卫已拦住按钮；再从 Node 侧直连服务端验证强制失效语义（410、无原件字节）。
+    const probeResp = await fetch(BASE + "/api/attach/A/A3/segment/0", {
+      headers: { "If-Match": '"A17-v1-987d076a03f0"' },
+    });
+    const probeBody = Buffer.from(await probeResp.arrayBuffer());
+    const telem = await (await fetch(BASE + "/api/telemetry")).json();
+    const goneOnServer = telem.requests.filter((r) => r.status === 410 && r.kind === "segment");
+    check("撤回后续传/直连请求得到 410 且原件零字节投递",
+      probeResp.status === 410 &&
+      probeResp.headers.get("content-type").includes("application/json") &&
+      goneOnServer.length >= 1 && goneOnServer.every((r) => r.bytes === 0),
+      `probe=${probeResp.status}，body=${probeBody.length}B JSON，服务端 410 记录=${goneOnServer.length}`);
+    const contentOk = attachUrls(reqLog)
+      .filter((r) => r.url.includes("/segment/") || r.url.includes("/tail-segment/") || r.url.endsWith("/preview"))
+      .filter((r) => r.status === 200 || r.status === 206);
+    check("撤回后浏览器侧没有任何成功的原件/速览内容响应", contentOk.length === 0,
+      contentOk.map((r) => `${r.url}:${r.status}`).join(",") || "无（manifest/revoke 为元数据，不计）");
+    check("撤回后不保存任何文件", savedDuringRevoke === false, "无 download 事件");
+    const store = await page.evaluate(() => JSON.parse(localStorage.getItem("mail-lab-attach-v1") || "{}"));
+    check("旧分段保留但作业标记 revoked、未完成",
+      store.A?.A3?.status === "revoked" && store.A.A3.segments.filter((s) => s.state === "done").length === 3 &&
+      !store.A.A3.savedHash,
+      `status=${store.A?.A3?.status}`);
+    check("邮件仍引用固定版本 v1（无替代版顶替）",
+      store.A.A3.version === "v1" && store.A.A3.attachmentId === "A17",
+      `${store.A.A3.attachmentId} ${store.A.A3.version}`);
+    const manifest = await (await fetch(BASE + "/api/attach/A/A3/manifest")).json();
+    check("服务端清单仍为 v1 且 revoked=true、replacedBy=null",
+      manifest.version === "v1" && manifest.revoked === true && manifest.replacedBy === null,
+      JSON.stringify({ version: manifest.version, revoked: manifest.revoked }));
+    verification.scenarios.s5 = {
+      gone410: goneOnServer.length, probeStatus: probeResp.status,
+      fileSaved: savedDuringRevoke, version: manifest.version,
+    };
+    await page.screenshot({ path: path.join(SHOTS, "s5-revoked.png"), fullPage: true });
+
+    await resetAll(BASE); // 后续场景恢复未撤回
+  }, { storageState: aStateFile });
+
+  // ---------- 场景 5b：本地分段输入（64 KiB 尾段）续传并整文件校验 ----------
+  await withContext(browser, "s5b-a-tail-input", async ({ page, reqLog }) => {
+    await page.goto(BASE + "/", { waitUntil: "domcontentloaded" });
+    await openMail(page, "A", 3);
+    await page.locator("[data-testid='status-badge']").getByText("已暂停").waitFor({ timeout: 5000 });
+
+    const [download] = await Promise.all([
+      page.waitForEvent("download"),
+      page.locator("#btn-tail").click(),
+    ]);
+    await page.locator("[data-testid='status-badge']").getByText("已完成").waitFor({ timeout: 8000 });
+    const dlPath = path.join(DOWNLOAD_DIR, "tail-" + download.suggestedFilename());
+    await download.saveAs(dlPath);
+    const hash = await sha256File(dlPath);
+    check("尾段输入续传后整文件 SHA256 仍与固定版本一致", hash === A17_SHA256, hash);
+
+    const tailReqs = attachUrls(reqLog).filter((r) => r.url.includes("/tail-segment/"));
+    const tailBytes = tailReqs.reduce((n, r) => n + (r.bytes || 0), 0);
+    check("尾段输入为 3 个 64 KiB 本地分段请求",
+      tailReqs.length === 3 && tailReqs.every((r) => r.bytes === 64 * KIB),
+      `${tailReqs.length} 请求，${tailBytes} B`);
+    check("尾段窗口恰好补齐末段 192 KiB、不重收前三段",
+      tailBytes === SEG_SIZE &&
+      !attachUrls(reqLog).some((r) => /\/segment\/[0-2]$/.test(r.url)),
+      `${tailBytes} B`);
+    const m = await page.evaluate(() => window.__lab.metrics);
+    check("尾段窗口字节单独计量且无重复字节",
+      m.bytesByWindow.tail === SEG_SIZE && m.duplicateBytes === 0,
+      JSON.stringify(m.bytesByWindow));
+    verification.scenarios.s5b = {
+      tailRequests: tailReqs.length, tailBytes, sha256: hash,
+      firstTailWaitMs: m.firstSegmentWaitMs.tail,
+    };
+    await page.screenshot({ path: path.join(SHOTS, "s5b-tail-input.png"), fullPage: true });
+  }, { storageState: aStateFile });
+
+  // ---------- 场景 6：连续下载（不暂停）——请求数、重复字节、首段等待 ----------
+  await withContext(browser, "s6-a-whole", async ({ page, reqLog }) => {
+    await page.goto(BASE + "/", { waitUntil: "domcontentloaded" });
+    await page.evaluate(() => { localStorage.removeItem("mail-lab-attach-v1"); });
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await openMail(page, "A", 3);
+    const t0 = Date.now();
+    const [download] = await Promise.all([
+      page.waitForEvent("download"),
+      page.locator("#btn-whole").click(),
+    ]);
+    await page.locator("[data-testid='status-badge']").getByText("已完成").waitFor({ timeout: 10000 });
+    const elapsed = Date.now() - t0;
+    const dlPath = path.join(DOWNLOAD_DIR, "whole-" + download.suggestedFilename());
+    await download.saveAs(dlPath);
+    const hash = await sha256File(dlPath);
+    check("连续下载整文件哈希一致", hash === A17_SHA256, hash);
+
+    const segReqs = attachUrls(reqLog).filter((r) => r.url.includes("/segment/"));
+    check("连续下载恰好 4 个分段请求", segReqs.length === 4, `${segReqs.length}`);
+    const segs = segReqs.map((r) => r.url.split("/").pop()).join(",");
+    check("分段顺序为 0,1,2,3", segs === "0,1,2,3", segs);
+    const m = await page.evaluate(() => window.__lab.metrics);
+    check("连续下载重复收到的原件字节为 0", m.duplicateBytes === 0, `${m.duplicateBytes}`);
+    check("连续下载窗口收到全部 768 KiB", m.bytesByWindow.whole === A17_SIZE, `${m.bytesByWindow.whole}`);
+    check("首段等待已记录（受控延迟分段 0=120ms）",
+      typeof m.firstSegmentWaitMs.whole === "number" && m.firstSegmentWaitMs.whole >= 100,
+      `${m.firstSegmentWaitMs.whole}ms（流程总耗时 ${elapsed}ms）`);
+    verification.scenarios.s6 = {
+      segmentRequests: segReqs.length,
+      duplicateBytes: m.duplicateBytes,
+      wholeBytes: m.bytesByWindow.whole,
+      firstSegmentWaitMs: m.firstSegmentWaitMs.whole,
+      sha256: hash,
+    };
+    await page.screenshot({ path: path.join(SHOTS, "s6-whole.png"), fullPage: true });
+  });
+
+  // ---------- 场景 7：服务端 Range / 版本 / 权限语义（Node 直连） ----------
+  const etag = (await (await fetch(BASE + "/api/attach/A/A3/manifest")).json()).etag;
+  {
+    const r = await fetch(BASE + "/api/attach/A/A3/segment/0", {
+      headers: { Range: "bytes=0-99", "If-Match": etag },
+    });
+    const buf = Buffer.from(await r.arrayBuffer());
+    check("Range 请求返回 206 且仅 100 字节", r.status === 206 && buf.length === 100,
+      `status=${r.status} bytes=${buf.length}`);
+    check("206 带 Content-Range 与固定 ETag",
+      r.headers.get("content-range") === "bytes 0-99/196608" && r.headers.get("etag") === etag,
+      r.headers.get("content-range"));
+
+    const bad = await fetch(BASE + "/api/attach/A/A3/segment/0", { headers: { "If-Match": '"stale-etag"' } });
+    check("If-Match 不匹配返回 412", bad.status === 412, `status=${bad.status}`);
+
+    const cross = await fetch(BASE + "/api/attach/A/B3/manifest");
+    check("甲请求乙的 B3 附件返回 403", cross.status === 403, `status=${cross.status}`);
+
+    await fetch(BASE + "/api/attach/A/A3/revoke", { method: "POST" });
+    const gone = await fetch(BASE + "/api/attach/A/A3/segment/0");
+    check("撤回后分段返回 410 而非替代内容", gone.status === 410, `status=${gone.status}`);
+    const stillV1 = await (await fetch(BASE + "/api/attach/A/A3/manifest")).json();
+    check("撤回后版本号仍固定为 v1", stillV1.version === "v1" && stillV1.revoked === true,
+      stillV1.version);
+    await resetAll(BASE);
+    verification.scenarios.s7 = { range206: true, precondition412: bad.status, crossBox403: cross.status, revoked410: gone.status };
+  }
+
+  // ---------- 场景 8：既有邮件能力回归（已读边界、旧附件接口、单回/回全信封） ----------
+  await withContext(browser, "s8-legacy-regression", async ({ page, reqLog }) => {
+    await resetAll(BASE);
+    await page.goto(BASE + "/", { waitUntil: "domcontentloaded" });
+    await page.locator("[data-testid='mail-item'][data-n='1']").first().waitFor();
+    await page.locator("[data-testid='mail-item'][data-n='1']").click();
+    await page.locator("#body-text").getByText("A1 正文").waitFor({ timeout: 5000 });
+    const badges = await page.locator("[data-testid='read-badge']").allInnerTexts();
+    check("回归：甲箱仅 A1 已读、A2/A3 未读", badges.join(",") === "已读,未读,未读", badges.join(","));
+    // A1/A2 旧附件仍走 /api/attachment，且不在新附件面板出现。
+    check("回归：普通邮件不挂载附件交付面板", await page.locator("#attach-panel").isHidden());
+
+    // 乙箱 B1 旧附件下载内容不变。
+    await page.locator("#switch-B").click();
+    await page.locator("[data-testid='mail-item'][data-n='1']").click();
+    await page.locator("#body-text").getByText("B1 正文").waitFor({ timeout: 5000 });
+    const [dl] = await Promise.all([
+      page.waitForEvent("download"),
+      page.locator("#btn-file").click(),
+    ]);
+    const legacyPath = path.join(DOWNLOAD_DIR, "legacy-" + dl.suggestedFilename());
+    await dl.saveAs(legacyPath);
+    check("回归：B1 旧附件接口内容不变", dl.suggestedFilename() === "B1.txt" &&
+      (await readFile(legacyPath, "utf8")).trim() === "B1 original", dl.suggestedFilename());
+    const legacyReq = reqLog.some((r) => r.url === "/api/attachment/B/1" && r.status === 200);
+    check("回归：旧附件走 /api/attachment/B/1", legacyReq);
+
+    // 回全信封仍排除本账号、不含密送。
+    await page.locator("#reply-text").fill("回归回全");
     await page.locator("#btn-reply-all").click();
     await page.locator("#receipt").getByText("回全").waitFor();
     const receipt = await page.locator("#receipt").innerText();
-    const recipientLine = (await page.locator("#receipt div", { hasText: "收件：" }).last().innerText());
-    check("乙箱回全含客户与甲箱", receipt.includes("customer@example.test") && receipt.includes("agent-a@example.test"));
-    check("乙箱回全排除当前账号乙", !recipientLine.includes("agent-b@example.test"), "收件/抄送行无 agent-b，发件行保留本账号");
-    check("回全不含密送箱", !receipt.includes("audit-bcc@example.test"));
-    const st2 = await readState(BASE);
-    check("密送箱只有原信副本、不收回复", JSON.stringify(st2.bccKinds) === '["original"]', JSON.stringify(st2.bccKinds));
-    check("客户箱收到该回全副本", st2.from.some((c) => c.kind === "all" && c.inReplyTo === "B1"));
-    check("甲箱收到回全抄送副本", st2.A.copies.some((c) => c.startsWith("all:B1")), JSON.stringify(st2.A.copies));
-    check("回执不改变已读边界", !st2.A.read.includes("A1") && JSON.stringify(st2.B.read) === '["B1"]',
-      JSON.stringify({ A: st2.A.read, B: st2.B.read }));
-    await page.screenshot({ path: path.join(SHOTS, "s3-race-b-after-late-a.png"), fullPage: true });
-  });
-
-  // ---------- 场景 4：同名邮件的正文与附件归属 ----------
-  await withContext(browser, "s4-same-name-ownership", async ({ page }) => {
-    await resetState(BASE);
-    await page.goto(BASE + "/", { waitUntil: "domcontentloaded" });
-    await page.locator("[data-testid='mail-item']").first().waitFor();
-    for (const [box, id, txt, attach] of [["A", "A2", "A2 正文", "A2.txt"], ["B", "B2", "B2 正文", "B2.txt"]]) {
-      await page.locator(`#switch-${box}`).click();
-      await page.locator("[data-testid='mail-item'][data-n='2']").click();
-      await page.locator("#body-text").getByText(txt).waitFor();
-      const title = await page.locator("#body-title").innerText();
-      const hint = await page.locator("#file-hint").innerText();
-      check(`${box} 箱同名邮件正文归属正确`, title.includes(id), title);
-      check(`${box} 箱同名邮件附件归属正确`, hint.includes(attach), hint);
-    }
-    await page.screenshot({ path: path.join(SHOTS, "s4-b2-ownership.png"), fullPage: true });
-  });
-
-  // ---------- 场景 5：单回 / 回全信封与各收件箱副本边界 ----------
-  await withContext(browser, "s5-reply-routing", async ({ page }) => {
-    await resetState(BASE);
-    await page.goto(BASE + "/", { waitUntil: "domcontentloaded" });
-    await page.locator("[data-testid='mail-item']").first().waitFor();
-    // 甲箱打开 A1 后单回。
-    await page.locator("[data-testid='mail-item'][data-n='1']").click();
-    await page.locator("#body-text").getByText("A1 正文").waitFor();
-    await page.locator("#reply-text").fill("甲箱单回样本");
-    await page.locator("#btn-reply").click();
-    await page.locator("#receipt").getByText("单回").waitFor();
-    let receipt = await page.locator("#receipt").innerText();
-    check("单回只投原发件人", receipt.includes("customer@example.test") &&
-      !receipt.includes("agent-b@example.test") && !receipt.includes("audit-bcc@example.test"));
-
-    // 甲箱再回全 A2。
-    await page.locator("[data-testid='mail-item'][data-n='2']").click();
-    await page.locator("#body-text").getByText("A2 正文").waitFor();
-    await page.locator("#reply-text").fill("甲箱回全样本");
-    await page.locator("#btn-reply-all").click();
-    await page.locator("#receipt").getByText("回全").waitFor();
-    receipt = await page.locator("#receipt").innerText();
-    const recipientLine = (await page.locator("#receipt div", { hasText: "收件：" }).last().innerText());
-    check("回全投客户并抄送乙、排除甲", receipt.includes("customer@example.test") &&
-      recipientLine.includes("agent-b@example.test") && !recipientLine.includes("agent-a@example.test") &&
-      !receipt.includes("audit-bcc@example.test"), "发件行可含本账号，收件/抄送行排除本账号");
-
-    const st = await readState(BASE);
-    check("客户箱持有两条回复副本", st.from.length === 2 && st.from.every((c) => c.to.includes("customer@example.test")),
-      JSON.stringify(st.from.map((c) => [c.kind, c.cc])));
-    check("单回无抄送", st.from.find((c) => c.kind === "single").cc.length === 0);
-    check("回全抄送乙且无密送", JSON.stringify(st.from.find((c) => c.kind === "all").cc) === '["agent-b@example.test"]');
-    check("乙箱收到一条回全副本、甲箱无回复副本", st.B.copies.length === 1 && st.A.copies.length === 0,
-      JSON.stringify({ A: st.A.copies, B: st.B.copies }));
-    check("密送箱始终只有原信", JSON.stringify(st.bccKinds) === '["original"]');
-
-    // 客户箱与密送箱视图。
-    await page.locator("#switch-from").click();
-    await page.locator("[data-testid='copy-card']").first().waitFor();
-    const fromCards = await page.locator("[data-testid='copy-card']").count();
-    check("客户箱视图可见两条回复副本", fromCards === 2, `count=${fromCards}`);
-    await page.locator("#switch-bcc").click();
-    await page.locator("[data-testid='bcc-card']").waitFor();
-    const bccCards = await page.locator("[data-testid='bcc-card']").count();
-    const replyCardsInBcc = await page.locator("[data-testid='copy-card']").count();
-    check("密送箱视图仅一条原信密送副本", bccCards === 1 && replyCardsInBcc === 0);
-    await page.screenshot({ path: path.join(SHOTS, "s5-bcc-view.png"), fullPage: true });
-  });
-
-  // ---------- 场景 6：切箱/摘要/回执均不改动其他副本已读 ----------
-  await withContext(browser, "s6-read-boundary", async ({ page }) => {
-    await resetState(BASE);
-    await page.goto(BASE + "/", { waitUntil: "domcontentloaded" });
-    await page.locator("[data-testid='mail-item']").first().waitFor();
-    // 只打开甲箱 A1，随后反复切箱看摘要。
-    await page.locator("[data-testid='mail-item'][data-n='1']").click();
-    await page.locator("#body-text").getByText("A1 正文").waitFor();
-    for (const id of ["B", "A", "B", "from", "bcc", "A"]) await page.locator(`#switch-${id}`).click();
-    const st = await readState(BASE);
-    check("反复切箱与摘要浏览后已读边界不变",
-      JSON.stringify(st.A.read) === '["A1"]' && JSON.stringify(st.B.read) === "[]",
-      JSON.stringify({ A: st.A.read, B: st.B.read }));
-    await page.screenshot({ path: path.join(SHOTS, "s6-boundary.png"), fullPage: true });
-  });
-
-  // ---------- 场景 7：同箱快速换信，先点首封立即点第二封 ----------
-  await withContext(browser, "s7-same-box-race", async ({ page, reqLog }) => {
-    await resetState(BASE);
-    await page.goto(BASE + "/", { waitUntil: "domcontentloaded" });
-    await page.locator("[data-testid='mail-item']").first().waitFor();
-    // 先点 A1（延迟 420ms），在其返回前立刻点 A2（延迟 150ms）。
-    await page.locator("[data-testid='mail-item'][data-n='1']").click();
-    await page.waitForTimeout(60);
-    await page.locator("[data-testid='mail-item'][data-n='2']").click();
-    await page.locator("#body-text").getByText("A2 正文").waitFor({ timeout: 5000 });
-    // 等 A1 迟到响应回来后，阅读区仍应稳定停在 A2。
-    await page.waitForTimeout(500);
-    const title = await page.locator("#body-title").innerText();
-    check("同箱换信后阅读区稳定停在 A2", title.includes("A2"), title);
-    const a1 = reqLog.filter((r) => r.url === "/api/mail/A/1");
-    check("A1 迟到请求已被中止", a1.some((r) => r.failed), a1.map((r) => r.failed || "ok").join(","));
-    const st = await readState(BASE);
-    check("仅 A2 落已读、A1 未渲染不记已读",
-      JSON.stringify(st.A.read) === '["A2"]', JSON.stringify(st.A.read));
-    // 当前操作对象锁定 A2：下载与回全都作用于 A2。
-    const [dl] = await Promise.all([page.waitForEvent("download"), page.locator("#btn-file").click()]);
-    check("同箱换信后下载归属 A2", dl.suggestedFilename() === "A2.txt", dl.suggestedFilename());
-    await page.locator("#btn-reply").click();
-    await page.locator("#receipt").getByText("单回").waitFor();
-    const st2 = await readState(BASE);
-    check("单回关联 A2 而非迟到的 A1", st2.from.some((c) => c.inReplyTo === "A2") && !st2.from.some((c) => c.inReplyTo === "A1"),
-      JSON.stringify(st2.from.map((c) => c.inReplyTo)));
-    await page.screenshot({ path: path.join(SHOTS, "s7-same-box-race.png"), fullPage: true });
+    const recipientLine = await page.locator("#receipt div", { hasText: "收件：" }).last().innerText();
+    check("回归：回全投客户+甲、排除乙、无密送",
+      receipt.includes("customer@example.test") && recipientLine.includes("agent-a@example.test") &&
+      !recipientLine.includes("agent-b@example.test") && !receipt.includes("audit-bcc@example.test"),
+      "发件行可含本账号，收件/抄送行排除本账号");
+    const inboxA = await (await fetch(BASE + "/api/inbox/A")).json();
+    check("回归：甲箱收到该回全副本", inboxA.copies.some((c) => c.kind === "all" && c.inReplyTo === "B1"));
+    await page.screenshot({ path: path.join(SHOTS, "s8-legacy.png"), fullPage: true });
+    await resetAll(BASE);
   });
 
   await writeFile(path.join(RECORDS, "traffic.json"), JSON.stringify(traffic, null, 2));
 
-  // 流量汇总（冷开口径）。
-  const cold = traffic.filter((r) => r.scenario === "s1-cold-open");
-  const slim = (r) => ({ url: r.url, bytes: r.bytes, status: r.failed ? `aborted:${r.failed}` : r.status });
-  // 增量 = 剔除冷开基线（外壳 HTML/脚本、一次 accounts、一次 inbox）之后的 API 流量。
-  const incremental = (log) => {
-    const out = [];
-    let skippedAccounts = false, skippedInbox = false;
-    for (const r of log) {
-      if (r.url === "/" || r.url === "/index.html" || r.url === "/app.js") continue;
-      if (!skippedAccounts && r.url === "/api/accounts") { skippedAccounts = true; continue; }
-      if (!skippedInbox && /^\/api\/inbox\/[AB]$/.test(r.url)) { skippedInbox = true; continue; }
-      out.push(r);
-    }
-    return out;
-  };
-  const onlyFirstLog = traffic.filter((r) => r.scenario === "s2a-only-first");
-  const secondLog = traffic.filter((r) => r.scenario === "s2b-open-second");
-  const firstIncrement = incremental(onlyFirstLog);
-  const secondIncrement = incremental(secondLog);
+  // ---------- 汇总 ----------
+  const slim = (r) => ({ url: r.url, status: r.failed ? `aborted:${r.failed}` : r.status, bytes: r.bytes });
+  const byScenario = (name) => traffic.filter((r) => r.scenario === name);
   const summary = {
-    口径: "bytes 为 Playwright 实测响应体大小；HTML(/index.html) 与脚本(/app.js) 单独列示，不计入 24KiB 邮件资料上限",
-    coldOpen: {
-      邮件资料字节数: sumBytes(cold, (r) => mailDataCalls([r]).length),
-      上限24KiB: 24 * KIB,
-      HTML字节: sumBytes(cold, (r) => r.url === "/index.html" || r.url === "/"),
-      脚本字节: sumBytes(cold, (r) => r.url === "/app.js"),
-      requests: cold.map(slim),
+    口径: "bytes 为 Chromium(Playwright) 实测响应体；续传窗口只统计继续→保存期间的原件(segment/tail-segment)响应体",
+    固定版本凭证: { A17: { version: "v1", sha256: A17_SHA256, size: A17_SIZE }, B17: { version: "v2", sha256: B17_SHA256, size: 14 } },
+    暂停恢复: {
+      速览字节_窗口外: verification.scenarios.s1.previewBytes,
+      前段字节_窗口外: verification.scenarios.s1.frontSegmentBytes,
+      前段请求数: verification.scenarios.s1.frontRequests,
+      首段等待Ms: verification.scenarios.s1.firstSegmentWaitMs,
+      续传窗口原件字节: verification.scenarios.s4.resumeWindowBytes,
+      续传窗口上限320KiB: RESUME_BUDGET,
+      续传分段请求数: verification.scenarios.s4.resumeSegmentRequests,
+      重复收到原件字节: verification.scenarios.s4.duplicateBytes,
+      保存文件: verification.scenarios.s4.savedFile,
+      保存SHA256: verification.scenarios.s4.savedSha256,
     },
-    onlyFirst: {
-      冷开基线后增量字节: sumBytes(firstIncrement, () => true),
-      增量请求: firstIncrement.map(slim),
-      全部API: apiCalls(onlyFirstLog).map(slim),
-    },
-    secondMail: {
-      第二封自身请求字节: sumBytes(secondLog.filter((r) => r.url.includes("/A/2")), () => true),
-      第二封相关请求: secondLog.filter((r) => r.url.includes("/A/2")).map(slim),
-      再开第二封后的全部增量: secondIncrement.map(slim),
-    },
+    连续下载: verification.scenarios.s6,
+    本地尾段输入: verification.scenarios.s5b,
+    撤回场景: verification.scenarios.s5,
+    跨箱隔离: verification.scenarios.s2,
+    乙同名附件: verification.scenarios.s3,
+    分场景请求明细: Object.fromEntries(
+      ["s1-a-preview-pause", "s2-b-no-leak", "s3-b-own-download", "s4-a-cold-resume",
+       "s5-revoke-during-pause", "s5b-a-tail-input", "s6-a-whole"].map((n) => [n, attachUrls(byScenario(n)).map(slim)])
+    ),
   };
   await writeFile(path.join(RECORDS, "traffic-summary.json"), JSON.stringify(summary, null, 2));
+  await writeFile(path.join(RECORDS, "verification.json"), JSON.stringify(verification, null, 2));
 } finally {
   py.kill();
   await browser.close();

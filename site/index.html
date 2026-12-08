@@ -3,10 +3,10 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>本地多账号邮件工作台（修订版）</title>
+<title>本地邮件工作台 · 可恢复附件交付</title>
 <style>
 *{box-sizing:border-box}
-body{font:15px/1.6 system-ui,"PingFang SC","Microsoft YaHei",sans-serif;margin:0 auto;max-width:960px;padding:20px 16px 48px;color:#182536;background:#f4f7fa}
+body{font:15px/1.6 system-ui,"PingFang SC","Microsoft YaHei",sans-serif;margin:0 auto;max-width:980px;padding:20px 16px 48px;color:#182536;background:#f4f7fa}
 h1{font-size:20px;margin:4px 0 12px}
 h2{font-size:16px;margin:18px 0 8px}
 button{font:inherit;padding:6px 14px;margin:3px;border:1px solid #3a6ea5;background:#fff;border-radius:6px;cursor:pointer}
@@ -14,6 +14,7 @@ button:hover{background:#eef4fb}
 button.primary{background:#3a6ea5;color:#fff}
 button[disabled]{opacity:.45;cursor:not-allowed}
 button.active{background:#173e73;color:#fff;border-color:#173e73}
+button.danger{border-color:#a02626;color:#a02626}
 section,article,aside{background:#fff;padding:14px;margin:10px 0;border:1px solid #c8d4e2;border-radius:8px}
 .row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
 .muted{color:#5b6b7f;font-size:13px}
@@ -21,6 +22,9 @@ section,article,aside{background:#fff;padding:14px;margin:10px 0;border:1px soli
 .badge.unread{background:#fde2e2;color:#a02626}
 .badge.read{background:#e2efe4;color:#2c7a3d}
 .badge.copy{background:#e7eefc;color:#274b86}
+.badge.v{background:#eef2f7;border:1px solid #c8d4e2;color:#274b86}
+.badge.gone{background:#fde2e2;color:#a02626;border:1px solid #e3b1b1}
+.badge.ok{background:#e2efe4;color:#2c7a3d}
 .mail-item{display:flex;gap:10px;align-items:center;padding:8px 10px;border:1px solid #d5deea;border-radius:6px;margin:6px 0;cursor:pointer;background:#fbfdff}
 .mail-item:hover{border-color:#3a6ea5}
 .addr{font-family:ui-monospace,monospace;font-size:12px;color:#33475f}
@@ -34,11 +38,21 @@ textarea{width:100%;min-height:64px;font:inherit;padding:8px;border:1px solid #c
 dl{display:grid;grid-template-columns:96px 1fr;gap:4px 10px;margin:8px 0}
 dt{color:#5b6b7f}
 dd{margin:0}
+.seg-chips{display:flex;gap:6px;flex-wrap:wrap;margin:8px 0}
+.seg{font-family:ui-monospace,monospace;font-size:12px;border:1px solid #c8d4e2;border-radius:6px;padding:3px 9px;background:#f7f9fc}
+.seg.done{background:#e2efe4;border-color:#9cc7a6;color:#2c7a3d}
+.seg.working{background:#fff4d6;border-color:#d8b84d}
+.progress{height:8px;background:#eef2f7;border-radius:5px;overflow:hidden;margin:8px 0}
+.progress i{display:block;height:100%;background:#3a6ea5;width:0}
+#attach-result{border-left:4px solid #3a6ea5}
+#attach-result.gone{border-left-color:#a02626;background:#fdf3f3}
+#attach-result.err{border-left-color:#b07a12;background:#fffaef}
+.metrics{font-family:ui-monospace,monospace;font-size:12px;background:#f7f9fc;border:1px solid #dde5ef;border-radius:6px;padding:8px 10px;margin-top:8px;white-space:pre-wrap}
 </style>
 </head>
 <body>
 <main id="app">
-  <h1>本地多账号邮件工作台</h1>
+  <h1>本地邮件工作台 · 可恢复附件交付</h1>
   <div class="row" id="switcher"></div>
   <p class="muted" id="whoami"></p>
   <section id="list-panel">
@@ -50,10 +64,28 @@ dd{margin:0}
     <dl id="body-meta"></dl>
     <article id="body-text"></article>
     <details><summary class="muted" id="proof-summary"></summary><pre id="proof"></pre></details>
-    <div class="row">
-      <button id="btn-file">下载附件</button>
+    <div class="row" id="legacy-file-row" hidden>
+      <button id="btn-file">下载普通附件</button>
       <span class="muted" id="file-hint"></span>
     </div>
+
+    <section id="attach-panel" hidden>
+      <h2>附件交付（可恢复）</h2>
+      <div id="attach-head" class="row"></div>
+      <div class="seg-chips" id="seg-chips"></div>
+      <div class="progress"><i id="progress-bar"></i></div>
+      <div class="row">
+        <button id="btn-preview">读速览</button>
+        <button id="btn-whole" class="primary">连续下载原件</button>
+        <button id="btn-pause">取前三段后暂停</button>
+        <button id="btn-resume">继续原件</button>
+        <button id="btn-tail">尾段输入续传</button>
+        <button id="btn-revoke" class="danger">撤回版本（演示）</button>
+      </div>
+      <aside id="attach-result"><span class="muted">尚未开始下载。</span></aside>
+      <div class="metrics" id="metrics"></div>
+    </section>
+
     <h2>回复</h2>
     <textarea id="reply-text" placeholder="回复内容（虚构样本）"></textarea>
     <div class="row">

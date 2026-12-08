@@ -5,7 +5,16 @@
     "/api/mail/A/1": 420,
     "/api/mail/A/2": 150,
     "/api/mail/B/1": 80,
-    "/api/mail/B/2": 80
+    "/api/mail/B/2": 80,
+    "/api/attach/A/A3/preview": 60,
+    "/api/attach/A/A3/segment/0": 120,
+    "/api/attach/A/A3/segment/1": 90,
+    "/api/attach/A/A3/segment/2": 90,
+    "/api/attach/A/A3/segment/3": 145,
+    "/api/attach/A/A3/tail-segment/0": 65,
+    "/api/attach/A/A3/tail-segment/1": 100,
+    "/api/attach/A/A3/tail-segment/2": 145,
+    "/api/attach/B/B3/segment/0": 70
   },
   "accounts": {
     "A": {"name": "客服甲", "address": "agent-a@example.test"},
@@ -23,11 +32,48 @@
   "mailboxes": {
     "A": [
       {"n": 1, "id": "A1", "file": "A1.json", "attachment": "A1.txt"},
-      {"n": 2, "id": "A2", "file": "A2.json", "attachment": "A2.txt"}
+      {"n": 2, "id": "A2", "file": "A2.json", "attachment": "A2.txt"},
+      {"n": 3, "id": "A3", "file": "A3.json", "attachment": "A17.bin",
+       "attachmentId": "A17", "version": "v1", "preview": "A17-preview.txt"}
     ],
     "B": [
       {"n": 1, "id": "B1", "file": "B1.json", "attachment": "B1.txt"},
-      {"n": 2, "id": "B2", "file": "B2.json", "attachment": "B2.txt"}
+      {"n": 2, "id": "B2", "file": "B2.json", "attachment": "B2.txt"},
+      {"n": 3, "id": "B3", "file": "B3.json", "attachment": "B17.bin",
+       "attachmentId": "B17", "version": "v2"}
     ]
+  },
+  "attachments": {
+    "A17": {
+      "name": "A17",
+      "versions": {
+        "v1": {
+          "file": "files/A17.bin",
+          "preview": "files/A17-preview.txt",
+          "segmentSize": 196608,
+          "segmentFiles": [
+            "files/A17-0.bin",
+            "files/A17-1.bin",
+            "files/A17-2.bin",
+            "files/A17-3.bin"
+          ],
+          "tailSegments": [
+            {"file": "files/A17-tail-0.bin", "start": 589824, "end": 655359},
+            {"file": "files/A17-tail-1.bin", "start": 655360, "end": 720895},
+            {"file": "files/A17-tail-2.bin", "start": 720896, "end": 786431}
+          ]
+        }
+      }
+    },
+    "B17": {
+      "name": "B17",
+      "versions": {
+        "v2": {
+          "file": "files/B17.bin",
+          "segmentSize": 196608,
+          "segmentFiles": ["files/B17.bin"]
+        }
+      }
+    }
   }
 }

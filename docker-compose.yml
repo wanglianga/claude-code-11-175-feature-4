@@ -1,11 +1,11 @@
 services:
   mail-workbench:
     build: .
-    image: local-mail-workbench:2.0
+    image: local-mail-workbench:3.0
     container_name: local-mail-workbench
     ports:
       - "8000:8000"
     volumes:
-      # 持久化已读 / 回复副本状态，容器重建后仍保留。
+      # 持久化已读 / 回复副本 / 附件撤回状态，容器重建后仍保留。
       - ./records:/app/records
     restart: unless-stopped

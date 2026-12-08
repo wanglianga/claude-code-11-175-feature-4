@@ -1,124 +1,176 @@
 {
-  "口径": "bytes 为 Playwright 实测响应体大小；HTML(/index.html) 与脚本(/app.js) 单独列示，不计入 24KiB 邮件资料上限",
-  "coldOpen": {
-    "邮件资料字节数": 845,
-    "上限24KiB": 24576,
-    "HTML字节": 3326,
-    "脚本字节": 12084,
-    "requests": [
-      {
-        "url": "/",
-        "bytes": 3326,
-        "status": 200
-      },
-      {
-        "url": "/app.js",
-        "bytes": 12084,
-        "status": 200
-      },
-      {
-        "url": "/api/accounts",
-        "bytes": 552,
-        "status": 200
-      },
-      {
-        "url": "/api/inbox/A",
-        "bytes": 293,
-        "status": 200
-      }
-    ]
+  "口径": "bytes 为 Chromium(Playwright) 实测响应体；续传窗口只统计继续→保存期间的原件(segment/tail-segment)响应体",
+  "固定版本凭证": {
+    "A17": {
+      "version": "v1",
+      "sha256": "987d076a03f00ee8b3c22cc6bb22f18e3c7e185158b551a7fcd487aee5eae2c3",
+      "size": 786432
+    },
+    "B17": {
+      "version": "v2",
+      "sha256": "d68c909547f12c79d3d81e77359128c6d943d9aa12a37c589f53e6f15edc3613",
+      "size": 14
+    }
   },
-  "onlyFirst": {
-    "冷开基线后增量字节": 15190,
-    "增量请求": [
+  "暂停恢复": {
+    "速览字节_窗口外": 19,
+    "前段字节_窗口外": 589824,
+    "前段请求数": 3,
+    "首段等待Ms": 124,
+    "续传窗口原件字节": 196608,
+    "续传窗口上限320KiB": 327680,
+    "续传分段请求数": 1,
+    "重复收到原件字节": 0,
+    "保存文件": "A17-v1.bin",
+    "保存SHA256": "987d076a03f00ee8b3c22cc6bb22f18e3c7e185158b551a7fcd487aee5eae2c3"
+  },
+  "连续下载": {
+    "segmentRequests": 4,
+    "duplicateBytes": 0,
+    "wholeBytes": 786432,
+    "firstSegmentWaitMs": 124,
+    "sha256": "987d076a03f00ee8b3c22cc6bb22f18e3c7e185158b551a7fcd487aee5eae2c3"
+  },
+  "本地尾段输入": {
+    "tailRequests": 3,
+    "tailBytes": 196608,
+    "sha256": "987d076a03f00ee8b3c22cc6bb22f18e3c7e185158b551a7fcd487aee5eae2c3",
+    "firstTailWaitMs": 69
+  },
+  "撤回场景": {
+    "gone410": 1,
+    "probeStatus": 410,
+    "fileSaved": false,
+    "version": "v1"
+  },
+  "跨箱隔离": {
+    "aRequestsWhileBrowsingB": 0,
+    "manifestProbe": 403,
+    "segmentProbe": 403
+  },
+  "乙同名附件": {
+    "file": "B17-v2.bin",
+    "bytes": 14,
+    "sha256": "d68c909547f12c79d3d81e77359128c6d943d9aa12a37c589f53e6f15edc3613"
+  },
+  "分场景请求明细": {
+    "s1-a-preview-pause": [
       {
-        "url": "/api/mail/A/1",
-        "bytes": 14856,
-        "status": 200
+        "url": "/api/attach/A/A3/manifest",
+        "status": 200,
+        "bytes": 1704
       },
       {
-        "url": "/api/read/A/1",
-        "bytes": 40,
-        "status": 200
+        "url": "/api/attach/A/A3/preview",
+        "status": 200,
+        "bytes": 19
       },
       {
-        "url": "/api/inbox/A",
-        "bytes": 294,
-        "status": 200
+        "url": "/api/attach/A/A3/segment/0",
+        "status": 200,
+        "bytes": 196608
+      },
+      {
+        "url": "/api/attach/A/A3/segment/1",
+        "status": 200,
+        "bytes": 196608
+      },
+      {
+        "url": "/api/attach/A/A3/segment/2",
+        "status": 200,
+        "bytes": 196608
       }
     ],
-    "全部API": [
+    "s2-b-no-leak": [
       {
-        "url": "/api/accounts",
-        "bytes": 552,
-        "status": 200
-      },
-      {
-        "url": "/api/inbox/A",
-        "bytes": 293,
-        "status": 200
-      },
-      {
-        "url": "/api/mail/A/1",
-        "bytes": 14856,
-        "status": 200
-      },
-      {
-        "url": "/api/read/A/1",
-        "bytes": 40,
-        "status": 200
-      },
-      {
-        "url": "/api/inbox/A",
-        "bytes": 294,
-        "status": 200
-      }
-    ]
-  },
-  "secondMail": {
-    "第二封自身请求字节": 29302,
-    "第二封相关请求": [
-      {
-        "url": "/api/mail/A/2",
-        "bytes": 29256,
-        "status": 200
-      },
-      {
-        "url": "/api/read/A/2",
-        "bytes": 46,
-        "status": 200
+        "url": "/api/attach/B/B3/manifest",
+        "status": 200,
+        "bytes": 499
       }
     ],
-    "再开第二封后的全部增量": [
+    "s3-b-own-download": [
       {
-        "url": "/api/mail/A/1",
-        "bytes": 14856,
-        "status": 200
+        "url": "/api/attach/B/B3/manifest",
+        "status": 200,
+        "bytes": 499
       },
       {
-        "url": "/api/read/A/1",
-        "bytes": 40,
-        "status": 200
+        "url": "/api/attach/B/B3/segment/0",
+        "status": 200,
+        "bytes": 14
+      }
+    ],
+    "s4-a-cold-resume": [
+      {
+        "url": "/api/attach/A/A3/manifest",
+        "status": 200,
+        "bytes": 1704
       },
       {
-        "url": "/api/inbox/A",
-        "bytes": 294,
-        "status": 200
+        "url": "/api/attach/A/A3/segment/3",
+        "status": 200,
+        "bytes": 196608
+      }
+    ],
+    "s5-revoke-during-pause": [
+      {
+        "url": "/api/attach/A/A3/manifest",
+        "status": 200,
+        "bytes": 1704
       },
       {
-        "url": "/api/mail/A/2",
-        "bytes": 29256,
-        "status": 200
+        "url": "/api/attach/A/A3/revoke",
+        "status": 200,
+        "bytes": 69
+      }
+    ],
+    "s5b-a-tail-input": [
+      {
+        "url": "/api/attach/A/A3/manifest",
+        "status": 200,
+        "bytes": 1704
       },
       {
-        "url": "/api/read/A/2",
-        "bytes": 46,
-        "status": 200
+        "url": "/api/attach/A/A3/tail-segment/0",
+        "status": 200,
+        "bytes": 65536
       },
       {
-        "url": "/api/inbox/A",
-        "bytes": 295,
-        "status": 200
+        "url": "/api/attach/A/A3/tail-segment/1",
+        "status": 200,
+        "bytes": 65536
+      },
+      {
+        "url": "/api/attach/A/A3/tail-segment/2",
+        "status": 200,
+        "bytes": 65536
+      }
+    ],
+    "s6-a-whole": [
+      {
+        "url": "/api/attach/A/A3/manifest",
+        "status": 200,
+        "bytes": 1704
+      },
+      {
+        "url": "/api/attach/A/A3/segment/0",
+        "status": 200,
+        "bytes": 196608
+      },
+      {
+        "url": "/api/attach/A/A3/segment/1",
+        "status": 200,
+        "bytes": 196608
+      },
+      {
+        "url": "/api/attach/A/A3/segment/2",
+        "status": 200,
+        "bytes": 196608
+      },
+      {
+        "url": "/api/attach/A/A3/segment/3",
+        "status": 200,
+        "bytes": 196608
       }
     ]
   }

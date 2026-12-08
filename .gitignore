@@ -2,6 +2,9 @@ node_modules/
 __pycache__/
 *.pyc
 records/state.json
+records/revoked.json
+records/state/
+records/verification.json
 records/*.log
 .DS_Store
 # Generated/runtime files excluded from GSB delivery
